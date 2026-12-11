@@ -447,7 +447,7 @@ static void WorkerThread() {
 
                 size_t finishedCount = doneFiles.fetch_add(1, std::memory_order_relaxed) + 1;
                 wchar_t sub[128];
-                swprintf_s(sub, L"Updating to v%ls (%zu / %zu files)", verW.c_str(), finishedCount, toDownload.size());
+                swprintf_s(sub, L"Updating to v%ls...", verW.c_str());
                 int pct = totalBytesToDownload > 0 ? (int)((doneBytes.load() * 100ULL) / totalBytesToDownload) : 100;
                 SetUi(sub, L"", pct);
             }
@@ -455,8 +455,8 @@ static void WorkerThread() {
         };
 
         wchar_t initSub[128];
-        swprintf_s(initSub, L"Updating to v%ls (0 / %zu files)", verW.c_str(), toDownload.size());
-        SetUi(initSub, L"Starting 6-thread high-speed download...", 0);
+        swprintf_s(initSub, L"Updating to v%ls...", verW.c_str());
+        SetUi(initSub, L"Downloading game files...", 0);
 
         for (size_t t = 0; t < numThreads; ++t) pool.emplace_back(workerFn);
         for (auto& th : pool) if (th.joinable()) th.join();
