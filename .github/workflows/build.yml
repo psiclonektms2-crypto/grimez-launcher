@@ -1,0 +1,38 @@
+name: Build GrimeZ Launcher
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x86
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Compile resources and binary
+        shell: cmd
+        run: |
+          cd src
+          rc /nologo GrimeZLauncher.rc
+          cl /nologo /O2 /MT /EHsc /DUNICODE /D_UNICODE GrimeZLauncher.cpp GrimeZLauncher.res /Fe:..\GrimeZLauncher.exe /link /SUBSYSTEM:WINDOWS /DYNAMICBASE /NXCOMPAT /MANIFEST:EMBED /MANIFESTUAC:"level='asInvoker' uiAccess='false'" wininet.lib user32.lib gdi32.lib shell32.lib ole32.lib
+
+      - name: Upload launcher artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GrimeZLauncher
+          path: GrimeZLauncher.exe
+          if-no-files-found: error
