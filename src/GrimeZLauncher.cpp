@@ -15,10 +15,45 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <set>
 
 #pragma comment(lib, "wininet.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "advapi32.lib")
+
+static std::string ReadInstalledVersion() {
+    HKEY hKey = nullptr;
+    std::string ver;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\GrimeZ\\Metin2", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        char buf[64]{};
+        DWORD sz = sizeof(buf) - 1;
+        DWORD type = 0;
+        if (RegQueryValueExA(hKey, "Version", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS && type == REG_SZ) {
+            ver.assign(buf);
+        }
+        RegCloseKey(hKey);
+    }
+    return ver;
+}
+
+static void WriteInstalledVersion(const std::string& ver) {
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\GrimeZ\\Metin2", 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        RegSetValueExA(hKey, "Version", 0, REG_SZ, reinterpret_cast<const BYTE*>(ver.c_str()), (DWORD)(ver.size() + 1));
+        RegCloseKey(hKey);
+    }
+}
+
+static bool GetFastFileSize(const std::wstring& path, uint64_t& outSize) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    LARGE_INTEGER li{};
+    li.HighPart = fad.nFileSizeHigh;
+    li.LowPart = fad.nFileSizeLow;
+    outSize = static_cast<uint64_t>(li.QuadPart);
+    return true;
+}
 
 static const char* PATCH_HOST     = "grimez.eu";
 static const char* PATCH_BASE_URL = "https://grimez.eu/patch/";
@@ -246,9 +281,30 @@ static uint64_t ExtractJsonUint(const std::string& json, size_t start, const std
     return val;
 }
 
-static bool ParseManifest(const std::string& json, std::string& outVersion, std::vector<ManifestFile>& outFiles) {
+static bool ParseManifest(const std::string& json, std::string& outVersion, std::string& outPrevVersion,
+                          std::set<std::string>& outChanged, std::vector<ManifestFile>& outFiles) {
     outVersion = ExtractJsonString(json, 0, "version", 512);
     if (outVersion.empty()) return false;
+    outPrevVersion = ExtractJsonString(json, 0, "prev_version", 512);
+
+    outChanged.clear();
+    size_t cpos = json.find("\"changed\"");
+    if (cpos != std::string::npos) {
+        size_t ca = json.find('[', cpos);
+        size_t ce = (ca != std::string::npos) ? json.find(']', ca) : std::string::npos;
+        if (ca != std::string::npos && ce != std::string::npos) {
+            size_t p = ca + 1;
+            while (p < ce) {
+                size_t q1 = json.find('"', p);
+                if (q1 == std::string::npos || q1 >= ce) break;
+                size_t q2 = json.find('"', q1 + 1);
+                if (q2 == std::string::npos || q2 >= ce) break;
+                outChanged.insert(json.substr(q1 + 1, q2 - q1 - 1));
+                p = q2 + 1;
+            }
+        }
+    }
+
     size_t fpos = json.find("\"files\"");
     if (fpos == std::string::npos) return false;
     size_t arr = json.find('[', fpos);
@@ -325,9 +381,10 @@ static void WorkerThread() {
         return;
     }
 
-    std::string remoteVer;
+    std::string remoteVer, prevVer;
+    std::set<std::string> changedSet;
     std::vector<ManifestFile> files;
-    if (!ParseManifest(manifestJson, remoteVer, files)) {
+    if (!ParseManifest(manifestJson, remoteVer, prevVer, changedSet, files)) {
         InternetCloseHandle(hInet);
         SetUi(L"Invalid manifest", L"Launching game...", 0);
         Sleep(1200);
@@ -335,41 +392,67 @@ static void WorkerThread() {
         return;
     }
 
-    std::wstring verW = Utf8ToWide(remoteVer);
-    SetUi(L"Updating to v" + verW + L"...", L"Verifying local files...", 10);
+    // Remove legacy loose patch_version.txt if present
+    DeleteFileW((g_baseDir + L"\\patch_version.txt").c_str());
 
-    // Check which files actually need downloading
+    std::string localVer = ReadInstalledVersion();
+    std::wstring verW = Utf8ToWide(remoteVer);
+
+    // Fast path 1: Already on latest version -> zero disk scan, instant launch!
+    if (!g_isFreshInstall && !localVer.empty() && localVer == remoteVer) {
+        InternetCloseHandle(hInet);
+        SetUi(L"Up to date! (v" + verW + L")", L"Launching Metin2...", 100);
+        Sleep(150);
+        LaunchGameAndExit();
+        return;
+    }
+
+    // Fast path 2: Incremental delta update -> only check/download files in manifest["changed"]!
+    bool deltaOnly = (!g_isFreshInstall && !prevVer.empty() && localVer == prevVer && !changedSet.empty());
+    SetUi(L"Updating to v" + verW + L"...", deltaOnly ? L"Checking updated files..." : L"Verifying game files...", 10);
+
     std::vector<ManifestFile> toDownload;
     uint64_t totalBytesToDownload = 0;
     for (size_t i = 0; i < files.size(); ++i) {
         const auto& mf = files[i];
-        // Never overwrite running GrimeZUpdater.exe in-place (allowed on fresh install into subfolder)
         std::string low = mf.path;
         for (char& c : low) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
         if (!g_isFreshInstall && (low == "grimezupdater.exe" || low == "zellaupdater.exe")) continue;
+
+        if (deltaOnly && changedSet.find(mf.path) == changedSet.end()) continue;
 
         std::wstring relW = Utf8ToWide(mf.path);
         for (wchar_t& wc : relW) if (wc == L'/') wc = L'\\';
         std::wstring localPath = g_baseDir + L"\\" + relW;
 
         bool need = true;
-        uint32_t localCrc = 0;
-        uint64_t localSize = 0;
-        if (ComputeFileCrc32AndSize(localPath, localCrc, localSize)) {
-            if (localSize == mf.size) {
-                char hex[16];
-                sprintf_s(hex, "%08x", localCrc);
-                std::string rcrc = mf.crc32;
-                for (char& c : rcrc) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-                if (rcrc == hex) need = false;
+        uint64_t fastSize = 0;
+        if (GetFastFileSize(localPath, fastSize) && fastSize == mf.size) {
+            // Skip multi-GB CRC32 read on giant unchanged packs (>5 MB) unless explicitly in delta changed list
+            if (!deltaOnly && mf.size > 5ULL * 1024ULL * 1024ULL) {
+                need = false;
+            } else {
+                uint32_t localCrc = 0;
+                uint64_t localSize = 0;
+                if (ComputeFileCrc32AndSize(localPath, localCrc, localSize) && localSize == mf.size) {
+                    char hex[16];
+                    sprintf_s(hex, "%08x", localCrc);
+                    std::string rcrc = mf.crc32;
+                    for (char& c : rcrc) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+                    if (rcrc == hex) need = false;
+                }
             }
         }
         if (need) {
             toDownload.push_back(mf);
             totalBytesToDownload += mf.size;
         }
-        int checkPct = 10 + (int)((i + 1) * 15 / files.size());
-        SetUi(L"", L"Checking: " + Utf8ToWide(mf.path), checkPct);
+        if (deltaOnly) {
+            SetUi(L"", L"Checking: " + Utf8ToWide(mf.path), 15);
+        } else if ((i & 7) == 0) {
+            int checkPct = 10 + (int)((i + 1) * 15 / files.size());
+            SetUi(L"", L"Checking: " + Utf8ToWide(mf.path), checkPct);
+        }
     }
 
     if (!toDownload.empty()) {
@@ -472,14 +555,9 @@ static void WorkerThread() {
 
     InternetCloseHandle(hInet);
 
-    // Save local patch_version.txt
-    std::wstring verFile = g_baseDir + L"\\patch_version.txt";
-    HANDLE hv = CreateFileW(verFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hv != INVALID_HANDLE_VALUE) {
-        DWORD w = 0;
-        WriteFile(hv, remoteVer.c_str(), (DWORD)remoteVer.size(), &w, nullptr);
-        CloseHandle(hv);
-    }
+    // Save installed version in Windows Registry (no loose patch_version.txt on disk)
+    WriteInstalledVersion(remoteVer);
+    DeleteFileW((g_baseDir + L"\\patch_version.txt").c_str());
 
     if (g_isFreshInstall) {
         CreateDesktopShortcut(g_relaunchExe, g_baseDir);
